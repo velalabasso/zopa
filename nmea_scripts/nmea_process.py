@@ -267,7 +267,28 @@ CLOCK_OFFSET_MIN_S = 60     # en dessous : horloge considérée juste
 RETRO_TOLERANCE_S  = 300    # écart > médiane ± 5 min → event rétrodaté
 
 
+def nmea_checksum_ok(line):
+    """
+    Vrai si la trame NMEA est complète et intacte : elle doit finir par *hh
+    et hh doit être le XOR des caractères entre '$' et '*'.
+    Élimine les trames coupées en deux par l'ancien logger (ex. une date
+    tronquée "2911" qui donnait un point daté de 2012 sur la carte).
+    """
+    star = line.rfind("*")
+    if not line.startswith("$") or star < 0 or len(line) < star + 3:
+        return False
+    c = 0
+    for ch in line[1:star]:
+        c ^= ord(ch)
+    return line[star + 1:star + 3].upper() == f"{c:02X}"
+
+
+MIN_VALID_YEAR = 2020   # date GPS antérieure → trame aberrante, ignorée
+
+
 def _rmc_dt(line):
+    if not nmea_checksum_ok(line):
+        return None
     p = line.split(",")
     if len(p) < 10 or len(p[1]) < 6 or len(p[9]) != 6:
         return None
@@ -565,6 +586,8 @@ def parse_nmea(file_path):
         # =========================================================
         if not line.startswith("$"):
             continue
+        if not nmea_checksum_ok(line):
+            continue            # trame coupée ou corrompue → ignorée
 
         parts = line.split(",")
 
@@ -577,9 +600,11 @@ def parse_nmea(file_path):
             if current:
                 records.append(current.copy())
                 current = {}
-            if len(parts) < 10:
-                continue
-            dt  = pd.to_datetime(parts[9]+parts[1], format="%d%m%y%H%M%S", errors="coerce")
+            if len(parts) < 10 or parts[2] != "A":
+                continue        # pas de fix GPS valide ("V")
+            dt  = pd.to_datetime(parts[9]+parts[1][:6], format="%d%m%y%H%M%S", errors="coerce")
+            if pd.isnull(dt) or dt.year < MIN_VALID_YEAR:
+                continue        # date GPS aberrante
             lat = nmea_to_decimal(parts[3], parts[4])
             lon = nmea_to_decimal(parts[5], parts[6])
             sog = safe_float(parts[7])
@@ -708,6 +733,49 @@ def parse_nmea(file_path):
 
     meta["_first_datetime"] = first_datetime
     return df, df_events, meta
+
+
+# =========================================================
+# POINTS GPS ABERRANTS ("pics")
+# =========================================================
+# Même règle que la carte du site : un point isolé très loin de ses deux
+# voisins (aller ET retour à plus de MAX_SPEED_KN) est une position fausse.
+# Un vrai saut après une coupure GPS (un seul saut, pas d'aller-retour)
+# est conservé.
+
+MAX_SPEED_KN = 30
+MIN_SPIKE_NM = 2
+
+
+def drop_gps_spikes(df):
+    if df.empty or "lat_raw" not in df.columns:
+        return df
+    lats = df["lat_raw"].values.astype(float)
+    lons = df["lon_raw"].values.astype(float)
+    ts   = pd.to_datetime(df["datetime"]).values.astype("datetime64[s]").astype("int64")
+    keep = np.ones(len(df), dtype=bool)
+    prev = None
+    for i in range(len(df)):
+        if np.isnan(lats[i]) or np.isnan(lons[i]):
+            continue
+        # voisin suivant avec une position valide
+        j = i + 1
+        while j < len(df) and (np.isnan(lats[j]) or np.isnan(lons[j])):
+            j += 1
+        if prev is not None and j < len(df):
+            d1 = haversine_nm(lats[prev], lons[prev], lats[i], lons[i])
+            d2 = haversine_nm(lats[i], lons[i], lats[j], lons[j])
+            h1 = max(abs(ts[i] - ts[prev]), 1) / 3600.0
+            h2 = max(abs(ts[j] - ts[i]), 1) / 3600.0
+            if (d1 > MIN_SPIKE_NM and d2 > MIN_SPIKE_NM
+                    and d1 / h1 > MAX_SPEED_KN and d2 / h2 > MAX_SPEED_KN):
+                keep[i] = False
+                continue
+        prev = i
+    removed = int((~keep).sum())
+    if removed:
+        print(f"  [GPS] {removed} position(s) aberrante(s) retirée(s)")
+    return df[keep].reset_index(drop=True)
 
 
 # =========================================================
@@ -1937,7 +2005,9 @@ def generate_pdf(df, df_events, meta, out_pdf, in_progress=False):
 # BATCH PROCESSING
 # =========================================================
 
-for log_dir_name in os.listdir(base_folder):
+failed_legs = []
+
+for log_dir_name in sorted(os.listdir(base_folder)):
 
     log_dir = os.path.join(base_folder, log_dir_name)
     if not os.path.isdir(log_dir): continue
@@ -1970,34 +2040,44 @@ for log_dir_name in os.listdir(base_folder):
 
     status = "IN PROGRESS" if in_progress else "DONE"
     print(f"Processing [{status}] : {target_file}")
+    try:
 
-    df, df_events, meta = parse_nmea(path)
-    if df.empty:
-        print("  Empty file, skipped."); continue
+        df, df_events, meta = parse_nmea(path)
+        if df.empty:
+            print("  Empty file, skipped."); continue
 
-    df = df.sort_values("datetime").reset_index(drop=True)
+        df = df.sort_values("datetime").reset_index(drop=True)
+        df = drop_gps_spikes(df)
 
-    df_xlsx = df.copy()
-    if "datetime" in df_xlsx.columns and not df_xlsx.empty:
-        try:
-            df_xlsx["datetime"] = pd.to_datetime(df_xlsx["datetime"])
-            df_xlsx = df_xlsx.dropna(subset=["datetime"])
-            df_xlsx = df_xlsx.set_index("datetime")
-            df_xlsx = df_xlsx.resample("1min").first().dropna(how="all")
-            df_xlsx = df_xlsx.reset_index()
-        except Exception as e:
-            print(f"  [WARN] resample XLSX: {e}")
-            df_xlsx = df
-    df_xlsx.to_excel(out_xlsx, index=False)
-    print(f"  XLSX : {out_xlsx}  ({len(df_xlsx)} rows)")
+        df_xlsx = df.copy()
+        if "datetime" in df_xlsx.columns and not df_xlsx.empty:
+            try:
+                df_xlsx["datetime"] = pd.to_datetime(df_xlsx["datetime"])
+                df_xlsx = df_xlsx.dropna(subset=["datetime"])
+                df_xlsx = df_xlsx.set_index("datetime")
+                df_xlsx = df_xlsx.resample("1min").first().dropna(how="all")
+                df_xlsx = df_xlsx.reset_index()
+            except Exception as e:
+                print(f"  [WARN] resample XLSX: {e}")
+                df_xlsx = df
+        df_xlsx.to_excel(out_xlsx, index=False)
+        print(f"  XLSX : {out_xlsx}  ({len(df_xlsx)} rows)")
 
-    df_01nm = resample_every_0_1nm(df, df_events=df_events)
-    df_01nm.to_csv(out_csv, index=False)
-    print("  CSV  :", out_csv)
+        df_01nm = resample_every_0_1nm(df, df_events=df_events)
+        df_01nm.to_csv(out_csv, index=False)
+        print("  CSV  :", out_csv)
 
-    generate_pdf(df, df_events, meta, out_pdf, in_progress=in_progress)
+        generate_pdf(df, df_events, meta, out_pdf, in_progress=in_progress)
 
-    run_science_export(df, df_events, meta, log_dir, base)
+        run_science_export(df, df_events, meta, log_dir, base)
+    except Exception as e:
+        # Un leg en erreur ne doit pas bloquer le traitement des autres
+        import traceback
+        failed_legs.append((target_file, f"{type(e).__name__}: {e}"))
+        print(f"  ✗ ERREUR sur {target_file} : {type(e).__name__}: {e}")
+        traceback.print_exc()
+        print("  → leg ignoré, on passe au suivant")
+        continue
 
 # =========================================================
 # TRACE UNIQUE POUR LA CARTE DU SITE  (nmea_logs/track_all.csv)
@@ -2059,3 +2139,12 @@ def build_track_all(folder):
 
 
 build_track_all(base_folder)
+
+if failed_legs:
+    print("\n==================================================")
+    print(f"  ✗ {len(failed_legs)} leg(s) en erreur (les autres ont été traités) :")
+    for name, err in failed_legs:
+        print(f"    - {name} : {err}")
+    print("==================================================")
+else:
+    print("\n  ✓ Tous les legs ont été traités sans erreur.")
